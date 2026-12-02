@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
 import '../../client/http_client.dart';
 import '../models/analytics_event.dart';
@@ -6,11 +7,42 @@ import '../models/analytics_event.dart';
 const int _kBatchSize = 50;
 const Duration _kFlushDelay = Duration(seconds: 5);
 
+/// Where the analytics anonymous id is kept between app launches.
+abstract class AnonymousIdStore {
+  Future<String?> read();
+  Future<void> write(String id);
+}
+
+/// Default store: the platform keychain / encrypted prefs, same options as the
+/// SDK's session tokens. One id per device install, reused on every launch, so
+/// a returning anonymous user counts once in DAU/MAU, retention and funnels.
+class SecureAnonymousIdStore implements AnonymousIdStore {
+  static const String _key = 'nestcore_analytics_anonymous_id';
+  static const FlutterSecureStorage _storage = FlutterSecureStorage(
+    iOptions: IOSOptions(
+      accessibility: KeychainAccessibility.first_unlock_this_device,
+      synchronizable: false,
+    ),
+  );
+
+  const SecureAnonymousIdStore();
+
+  @override
+  Future<String?> read() => _storage.read(key: _key);
+
+  @override
+  Future<void> write(String id) => _storage.write(key: _key, value: id);
+}
+
 class AnalyticsService {
   final NestCoreHttpClient _httpClient;
   final String _baseUrl;
 
-  final String anonymousId;
+  /// Stable per-install id. Starts as a fresh UUID and is replaced by the
+  /// stored one once it loads; queued events are sent with the final value.
+  String get anonymousId => _anonymousId;
+  String _anonymousId;
+  late final Future<void> _anonymousIdReady;
   final String sessionId;
 
   String? _userId;
@@ -20,10 +52,27 @@ class AnalyticsService {
   AnalyticsService({
     required NestCoreHttpClient httpClient,
     required String baseUrl,
+    AnonymousIdStore idStore = const SecureAnonymousIdStore(),
   })  : _httpClient = httpClient,
         _baseUrl = baseUrl,
-        anonymousId = const Uuid().v4(),
-        sessionId = const Uuid().v4();
+        _anonymousId = const Uuid().v4(),
+        sessionId = const Uuid().v4() {
+    _anonymousIdReady = _loadAnonymousId(idStore);
+  }
+
+  /// Reuse the stored id, or persist the fresh one. Storage failures (e.g. a
+  /// locked keychain) keep the in-memory id for this launch: analytics must
+  /// never throw into the app.
+  Future<void> _loadAnonymousId(AnonymousIdStore store) async {
+    try {
+      final stored = await store.read();
+      if (stored != null && stored.isNotEmpty && stored.length <= 256) {
+        _anonymousId = stored;
+      } else {
+        await store.write(_anonymousId);
+      }
+    } catch (_) {}
+  }
 
   void identify(String userId, {Map<String, dynamic>? traits}) {
     _userId = userId;
@@ -85,9 +134,16 @@ class AnalyticsService {
     _queue.clear();
 
     try {
+      await _anonymousIdReady;
       await _httpClient.post(
         '$_baseUrl/api/analytics/events',
-        data: {'events': batch.map((e) => e.toJson()).toList()},
+        data: {
+          // Events queued before the stored id loaded carry the provisional
+          // one; every event of this instance belongs to the same install.
+          'events': batch
+              .map((e) => {...e.toJson(), 'anonymous_id': _anonymousId})
+              .toList(),
+        },
       );
     } catch (_) {
       // Silently discard failed batches — analytics must never crash the app.

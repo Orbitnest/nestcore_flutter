@@ -1,3 +1,9 @@
+## [1.12.0]
+
+### Fixed — analytics anonymous ID survives restarts
+- The analytics `anonymous_id` is now created once per install, stored in the keychain (encrypted preferences on Android) and reused on every launch. Before, each launch made a new ID, so one anonymous user counted as a new person every time they opened the app. The session ID is still new per launch.
+- Events tracked before the stored ID loads are sent with it. If storage is unavailable, the SDK falls back to an in-memory ID for that launch and keeps sending.
+
 ## [1.11.1]
 
 1.11.1: Support dio 5.11 (fixes a compile error: dio 5.10 added `DioExceptionType.transformTimeout`, which the error interceptor's exhaustive switch did not handle). No API changes.
