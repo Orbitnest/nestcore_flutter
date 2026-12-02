@@ -45,6 +45,12 @@ export 'src/realtime/nestcore_realtime.dart';
 export 'src/storage/nestcore_storage.dart';
 export 'src/storage/exceptions/storage_exception.dart';
 
+// Analytics — events, screens, crashes, automatic lifecycle events and
+// install attribution (client.analytics)
+export 'src/analytics/nestcore_analytics.dart';
+export 'src/analytics/analytics_options.dart';
+export 'src/analytics/navigator_observer.dart';
+
 // AI Gateway — chat, streaming, tool calls and embeddings
 export 'src/ai/nestcore_ai.dart';
 // AI data — memory, collections, threads, traces

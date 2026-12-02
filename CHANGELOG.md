@@ -1,3 +1,18 @@
+## [1.13.0]
+
+### Added — automatic analytics
+- **Lifecycle events, on by default.** `first_open` (once per install), `app_open` (every cold start and every return to the foreground), and `session_start` / `session_end`. A session is a foreground period; coming back after more than 30 minutes in the background starts a new one. `session_end` carries `duration_ms`. Queued events are sent when the app goes to the background.
+- **Every event now carries** `platform` (`ios`, `android`, `web`, `macos`, `windows` or `linux` instead of `flutter`), `app_version`, `sdk_version` (`nestcore_flutter/1.13.0`) and a `device_info` block (model, brand, OS version, locale, time zone, tablet or not, screen size).
+- **`NestCoreNavigatorObserver`** sends a `screen_view` for every named page route on push, pop and replace. `screen()` now sends `screen_name` (the standard key) as well as `screen`.
+- **Install attribution.** On Android the SDK reads the Google Play Install Referrer once per install, adds `utm_*` and `gclid` to `first_open`, and sends an `install_attribution` event. On iOS 14.3+ it sends the Apple Search Ads (AdServices) token to NestCore, which resolves the campaign with Apple (no ATT prompt needed).
+- **Campaigns from links:** `analytics.setCampaign(...)` and `analytics.setCampaignFromUri(uri)` add `utm_*` values to every event for 30 days and send `campaign_open`.
+- **`AnalyticsOptions`** on `NestCoreClient.create(analyticsOptions: ...)`: `autoTrack` (default on; `false` turns off all automatic events), `attribution` (default on), `captureErrors` (default off; chains `FlutterError.onError` and `PlatformDispatcher.instance.onError` into `crash` events, keeping your own handlers), `debug` (default off; prints each batch's accepted / rejected counts, rejection reasons and network failures), `appVersion` and `sessionTimeout`.
+- `analytics.anonymousId` and `analytics.sessionId`. `NestCoreAnalytics` is now exported.
+
+### Changed
+- The package is now a Flutter plugin with a small Android (Kotlin) and iOS (Swift) part for device info and attribution. It adds the Google Play Install Referrer library on Android and weak-links AdServices on iOS. No setup is needed; web and desktop keep working without it.
+- Installs that already had an analytics ID from 1.12.0 don't send `first_open` after updating.
+
 ## [1.12.0]
 
 ### Fixed — analytics anonymous ID survives restarts

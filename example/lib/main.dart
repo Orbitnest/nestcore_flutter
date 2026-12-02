@@ -24,6 +24,8 @@ class MyApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'NestCore Example',
+      // Automatic screen_view events from route names.
+      navigatorObservers: [NestCoreNavigatorObserver(nestcore.analytics)],
       home: HomeScreen(nestcore: nestcore),
     );
   }

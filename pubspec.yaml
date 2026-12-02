@@ -1,6 +1,6 @@
 name: nestcore_flutter
 description: Official Flutter SDK for NestCore — auth (MFA, passkeys, SMS), Postgres queries, realtime, storage, and vector search for your backend.
-version: 1.12.0
+version: 1.13.0
 homepage: https://nestcore.io
 repository: https://github.com/Orbitnest/nestcore_flutter
 
@@ -46,6 +46,13 @@ dev_dependencies:
 
 # The following section is specific to Flutter packages.
 flutter:
+  plugin:
+    platforms:
+      android:
+        package: io.nestcore.flutter
+        pluginClass: NestCoreFlutterPlugin
+      ios:
+        pluginClass: NestCoreFlutterPlugin
 
   # To add assets to your package, add an assets section, like this:
   # assets:

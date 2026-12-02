@@ -25,7 +25,7 @@ The client is built on the BLoC pattern internally, but you don't need to know B
 
 ```yaml
 dependencies:
-  nestcore_flutter: ^1.10.0
+  nestcore_flutter: ^1.13.0
 ```
 
 ```bash
@@ -38,7 +38,7 @@ The package was renamed in 1.9.0 when OrbitNest became NestCore. To upgrade, rep
 
 - **Old names still work.** `OrbitNestClient`, `OrbitNestException`, `OrbitNestAuth` and the other `OrbitNest*` types are deprecated aliases of their `NestCore*` replacements, so `OrbitNestClient.create(...)` and `on OrbitNestException catch` keep compiling (with deprecation warnings).
 - **The old import path still works.** `import 'package:nestcore_flutter/orbitnest_studio_flutter.dart';` re-exports the package. Switch to `package:nestcore_flutter/nestcore_flutter.dart` when convenient.
-- **Old `.env` names still work.** `ORBITNEST_ANON_KEY`, `ORBITNEST_DEBUG`, `ORBITNEST_API_TIMEOUT` and `ORBITNEST_API_URL` are read when the `NESTCORE_*` variable is not set.
+- **Old `.env` names still work** for now, but rename them: the key goes in `NESTCORE_ANON_KEY`, and a URL variable can be deleted (the SDK has a built-in default).
 - **Users stay signed in.** The SDK moves sessions stored under the old `orbitnest_*` secure-storage keys to the new `nestcore_*` keys on first launch.
 - The default API URL is now `https://api.nestcore.io`.
 
@@ -46,7 +46,7 @@ The aliases will be removed in a future major version.
 
 ## Configuration
 
-A client app authenticates with your project's **anon key** — a public, RLS-protected key. The project slug and API URL are encoded inside the anon key JWT and resolved automatically; you don't set them separately.
+A client app needs one setting: your project's **anon key**, a public, RLS-protected key. The project slug is read from the key, and the SDK talks to `https://api.nestcore.io` by default, so there is no URL to configure.
 
 Copy `.env.example` to `.env` and set your key:
 
@@ -57,9 +57,8 @@ NESTCORE_ANON_KEY=your_anon_key_here
 # Verbose SDK logging — leave false/unset in production
 NESTCORE_DEBUG=false
 
-# Optional. HTTP timeout in ms (default 180000). Local dev base URL override.
+# Optional. HTTP timeout in ms (default 180000).
 # NESTCORE_API_TIMEOUT=180000
-# NESTCORE_API_URL=http://localhost:3002
 ```
 
 Register `.env` as an asset in your app's `pubspec.yaml` (or skip `.env` entirely and pass `anonKey:` to `NestCoreClient.create`):
@@ -78,7 +77,8 @@ flutter:
 import 'package:nestcore_flutter/nestcore_flutter.dart';
 
 Future<void> main() async {
-  await EnvConfig.initialize();           // load .env
+  WidgetsFlutterBinding.ensureInitialized();
+  await EnvConfig.initialize();           // load .env (NESTCORE_ANON_KEY)
   final nestcore = NestCoreClient.create();
 
   // Or pass the key explicitly:
@@ -104,7 +104,7 @@ nestcore.database    // database CRUD + query builder
 nestcore.storage     // file storage
 nestcore.realtime    // live subscriptions, broadcast, presence
 nestcore.functions   // edge function invocation
-nestcore.analytics   // events, screens, crashes
+nestcore.analytics   // events, screens, crashes, lifecycle + attribution
 ```
 
 ## Authentication
@@ -467,14 +467,83 @@ Creating collections, adding shared documents, `memory.subjects()`/`reembed()` a
 
 ## Analytics
 
+Analytics needs nothing beyond the anon key: no URL and no separate analytics token. Create the client early in `main()` and the SDK starts collecting on its own.
+
 ```dart
 nestcore.analytics.identify('user-123');
 nestcore.analytics.track('purchase', properties: {'amount': 9.99});
-nestcore.analytics.screen('Home');
+nestcore.analytics.screen('Home');               // screen_view {screen_name: 'Home'}
 nestcore.analytics.crash(error, stackTrace: stackTrace);
 ```
 
-Events are batched and sent every few seconds; `dispose()` flushes the queue.
+Events are batched and sent every few seconds, when 50 are queued, and when the app goes to the background. `dispose()` flushes the queue. Analytics never throws into your app.
+
+### Automatic events
+
+On by default:
+
+| Event | When |
+|-------|------|
+| `first_open` | The first launch after install (once per install). On Android it carries the Play Store campaign (`utm_*`, `gclid`). |
+| `app_open` | Every cold start and every return to the foreground (`cold_start: true/false`). |
+| `session_start` / `session_end` | A session is a foreground period. Coming back after more than 30 minutes in the background starts a new session. `session_end` has `duration_ms`. |
+| `install_attribution` | Once per install on Android, from the Google Play Install Referrer. |
+
+Every event also carries `platform` (`ios`, `android`, `web`, `macos`, `windows` or `linux`), `app_version`, `sdk_version`, a `device_info` block (model, OS version, locale, time zone, screen size) and the install's persistent `anonymous_id`.
+
+Change the defaults with `AnalyticsOptions`:
+
+```dart
+final nestcore = NestCoreClient.create(
+  analyticsOptions: const AnalyticsOptions(
+    autoTrack: true,       // false: no automatic events or attribution at all
+    attribution: true,     // false: keep lifecycle events, skip install attribution
+    captureErrors: false,  // true: report uncaught errors as `crash` events
+    debug: false,          // true: print every batch result (use kDebugMode)
+    // appVersion: '1.4.0', // only needed on web and desktop
+  ),
+);
+```
+
+### Screen views
+
+Add the observer to your app and every named route becomes a `screen_view`:
+
+```dart
+MaterialApp(
+  navigatorObservers: [NestCoreNavigatorObserver(nestcore.analytics)],
+  routes: {...},
+);
+```
+
+It reports page routes on push, pop and replace, using `RouteSettings.name`. Unnamed routes, dialogs and sheets are skipped. For routes without names, pass `nameExtractor: (route) => ...`, and to report other route types, pass `routeFilter`.
+
+### Install attribution
+
+- **Android:** the SDK reads the Google Play Install Referrer once per install, adds `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `utm_term` and `gclid` to `first_open`, and sends an `install_attribution` event. Tag your Play links with `&referrer=utm_source%3Dreddit%26utm_campaign%3Dlaunch` to see them.
+- **iOS:** the SDK sends the Apple Search Ads (AdServices) token to NestCore, which resolves the campaign with Apple. This needs iOS 14.3 or later and no tracking (ATT) prompt.
+- **Deep links:** when your app opens from a link, pass it on. The `utm_*` values are added to every event for 30 days, and a `campaign_open` event is sent:
+
+```dart
+nestcore.analytics.setCampaignFromUri(uri); // reads utm_* and gclid; ignored if none
+// or set it yourself:
+nestcore.analytics.setCampaign(source: 'newsletter', medium: 'email', campaign: 'december');
+```
+
+### Debug mode
+
+With `debug: true`, each batch result is printed, including events the server rejected and why:
+
+```
+[NestCore] analytics batch of 3: accepted=2 rejected=1
+[NestCore]   rejected purchase (#2, 6f1c...): properties.amount must be a number
+```
+
+Network failures are printed too. Without debug mode, analytics stays silent.
+
+### Crash reporting
+
+`captureErrors: true` chains `FlutterError.onError` and `PlatformDispatcher.instance.onError`, so uncaught errors become `crash` events. Handlers that were already set (for example Crashlytics) still run. Install your own handlers before creating the client, or they replace the SDK's.
 
 ## Reactive state with BLoC
 
@@ -531,7 +600,7 @@ final rows = await db.from('users').select('*').eq('status', 'active').execute()
 | Storage | `nestcore.storage.from(bucket)` | upload, download, list, remove, public URLs + transforms |
 | Realtime | `nestcore.realtime.channel(name)` | Postgres changes, broadcast, presence |
 | Functions | `nestcore.functions` | invoke only (`invoke`, `call`, `get`/`post`/`put`/`delete`) |
-| Analytics | `nestcore.analytics` | `identify`, `track`, `screen`, `crash` |
+| Analytics | `nestcore.analytics`, `NestCoreNavigatorObserver` | `identify`, `track`, `screen`, `crash`, `setCampaign`, `setCampaignFromUri`; automatic lifecycle events and attribution (`AnalyticsOptions`) |
 | Config | `EnvConfig` | `.env` loading, runtime settings |
 
 Call `nestcore.dispose()` when the client is no longer needed to flush analytics and release the HTTP client and any open realtime connection.

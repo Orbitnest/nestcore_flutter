@@ -1,3 +1,4 @@
+import '../analytics/analytics_options.dart';
 import '../analytics/nestcore_analytics.dart';
 import '../analytics/services/analytics_service.dart';
 import 'dart:async';
@@ -62,14 +63,17 @@ class NestCoreClient {
   late final NestCoreMemory _memory;
   late final NestCoreCollections _collections;
   late final StreamSubscription<AuthState> _authSubscription;
+  final AnalyticsOptions _analyticsOptions;
 
   NestCoreClient._({
     required String baseUrl,
     required String projectSlug,
     required String anonKey,
+    AnalyticsOptions analyticsOptions = const AnalyticsOptions(),
   })  : _baseUrl = baseUrl,
         _projectSlug = projectSlug,
-        _anonKey = anonKey {
+        _anonKey = anonKey,
+        _analyticsOptions = analyticsOptions {
     _initialize();
   }
 
@@ -84,8 +88,14 @@ class NestCoreClient {
   /// belongs in a mobile app. The service-role key is a server-side admin
   /// credential and must NEVER be bundled into a shipped app — it is not
   /// accepted here by design.
+  ///
+  /// [analyticsOptions] controls automatic analytics: lifecycle events
+  /// (`first_open`, `app_open`, sessions) and install attribution are on by
+  /// default; crash capture and debug logging are opt-in. Pass
+  /// `const AnalyticsOptions(autoTrack: false)` to turn automatic events off.
   factory NestCoreClient.create({
     String? anonKey,
+    AnalyticsOptions analyticsOptions = const AnalyticsOptions(),
   }) {
     if (!EnvConfig.isInitialized) {
       throw Exception(
@@ -100,6 +110,7 @@ class NestCoreClient {
       baseUrl: EnvConfig.baseUrl,
       projectSlug: resolvedSlug,
       anonKey: resolvedAnonKey,
+      analyticsOptions: analyticsOptions,
     );
   }
 
@@ -148,8 +159,10 @@ class NestCoreClient {
     _analyticsService = AnalyticsService(
       httpClient: _httpClient,
       baseUrl: _baseUrl,
+      options: _analyticsOptions,
     );
     _analytics = NestCoreAnalytics(_analyticsService);
+    _analyticsService.start();
 
     // Initialize repositories
     _authRepository = AuthRepository(authService: _authService);
