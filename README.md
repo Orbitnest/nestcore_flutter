@@ -25,7 +25,7 @@ The client is built on the BLoC pattern internally, but you don't need to know B
 
 ```yaml
 dependencies:
-  nestcore_flutter: ^1.13.0
+  nestcore_flutter: ^1.13.1
 ```
 
 ```bash
@@ -477,6 +477,10 @@ nestcore.analytics.crash(error, stackTrace: stackTrace);
 ```
 
 Events are batched and sent every few seconds, when 50 are queued, and when the app goes to the background. `dispose()` flushes the queue. Analytics never throws into your app.
+
+**Offline and flaky networks.** A batch that can't be delivered (no connection, DNS not ready, timeout, HTTP 408, 429 or 5xx) is kept and sent again after 5 s, 30 s and 2 min, then the next time the app comes to the foreground. Undelivered events are saved when the app goes to the background and sent on the next launch if the app was killed. Up to 500 are kept; past that the oldest are dropped first, never `first_open` or `install_attribution`. Those two are marked done only once the server has answered for them. Other 4xx responses are final and are not retried.
+
+**Several clients, one analytics.** Every `NestCoreClient` for the same project in your app shares one analytics queue and session, so creating extra clients (for example a new one after sign-in) doesn't duplicate `app_open` or `session_start`. The first client created with `autoTrack: true` turns automatic tracking on, and it stops only when the project's last client is disposed.
 
 ### Automatic events
 

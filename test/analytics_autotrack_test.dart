@@ -321,7 +321,7 @@ void main() {
         expect(e['event_id'], isNotEmpty);
         expect(DateTime.parse(e['timestamp'] as String).isUtc, isTrue);
       }
-      expect(NestCoreConstants.version, '1.13.0');
+      expect(NestCoreConstants.version, '1.13.1');
     });
 
     test('appVersion option overrides the bundle version', () async {

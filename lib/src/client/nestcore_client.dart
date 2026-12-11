@@ -1,5 +1,6 @@
 import '../analytics/analytics_options.dart';
 import '../analytics/nestcore_analytics.dart';
+import '../analytics/services/analytics_hub.dart';
 import '../analytics/services/analytics_service.dart';
 import 'dart:async';
 import '../auth/bloc/auth_bloc.dart';
@@ -156,13 +157,16 @@ class NestCoreClient {
       projectSlug: _projectSlug,
     );
 
-    _analyticsService = AnalyticsService(
-      httpClient: _httpClient,
+    // Shared by every client of this project in the process: one queue, one
+    // session, one set of lifecycle events.
+    _analyticsService = AnalyticsHub.acquire(
       baseUrl: _baseUrl,
+      projectSlug: _projectSlug,
+      owner: this,
+      httpClient: _httpClient,
       options: _analyticsOptions,
     );
     _analytics = NestCoreAnalytics(_analyticsService);
-    _analyticsService.start();
 
     // Initialize repositories
     _authRepository = AuthRepository(authService: _authService);
@@ -439,7 +443,9 @@ class NestCoreClient {
     _databaseBloc.close();
     _functionsBloc.close();
     _tokenManager.dispose();
-    // Flush queued analytics first; the HTTP client closes once that is done.
-    _analyticsService.dispose().whenComplete(_httpClient.close);
+    // Analytics stops only with the project's last client (it flushes first);
+    // the HTTP client closes once that is done.
+    AnalyticsHub.release(baseUrl: _baseUrl, projectSlug: _projectSlug, owner: this)
+        .whenComplete(_httpClient.close);
   }
 }

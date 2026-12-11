@@ -18,6 +18,25 @@ import '../models/analytics_event.dart';
 const int _kBatchSize = 50;
 const Duration _kFlushDelay = Duration(seconds: 5);
 
+/// Events per request (the server takes up to 500).
+const int _kMaxRequestSize = 100;
+
+/// Undelivered events kept while offline. Past this, the oldest non-critical
+/// events are dropped first.
+const int _kMaxPending = 500;
+
+/// Backoff after a failed send. Once these are used up, the next try is when
+/// the app comes back to the foreground (or every last delay without
+/// lifecycle tracking).
+const List<Duration> _kRetryDelays = [
+  Duration(seconds: 5),
+  Duration(seconds: 30),
+  Duration(minutes: 2),
+];
+
+/// Never dropped from the retry queue while it is over [_kMaxPending].
+const Set<String> _kCriticalEvents = {'first_open', 'install_attribution'};
+
 /// How long `first_open` waits for the Play install referrer.
 const Duration _kReferrerWait = Duration(seconds: 3);
 
@@ -36,6 +55,43 @@ const String _kReferrerKey = 'nestcore_analytics_install_referrer';
 const String _kAppleAdsKey = 'nestcore_analytics_apple_ads';
 const String _kCampaignKey = 'nestcore_analytics_campaign';
 const String _kLastSessionKey = 'nestcore_analytics_last_session';
+
+/// Built events not yet delivered: written after a failed send and when the
+/// app goes to the background, sent first on the next launch.
+const String _kOutboxKey = 'nestcore_analytics_outbox';
+
+/// `first_open` marker: a plain ISO time once delivered (also what 1.13.0
+/// wrote), or `{"at": iso, "pending": <event>}` until the server settles it.
+class _FirstOpenState {
+  final String at;
+  final Map<String, dynamic>? pending;
+  const _FirstOpenState(this.at, this.pending);
+
+  static _FirstOpenState? parse(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    if (!raw.startsWith('{')) return _FirstOpenState(raw, null);
+    final m = jsonDecode(raw);
+    final at = m is Map ? m['at'] : null;
+    if (at is! String) return null;
+    final pending = m['pending'];
+    return _FirstOpenState(
+        at, pending is Map ? Map<String, dynamic>.from(pending) : null);
+  }
+}
+
+/// Install referrer marker: `done`, a failed-attempt count, or
+/// `{"pending": <install_attribution event>}` until the server settles it.
+Map<String, dynamic>? _pendingReferrerEvent(String? raw) {
+  if (raw == null || !raw.startsWith('{')) return null;
+  try {
+    final p = (jsonDecode(raw) as Map)['pending'];
+    return p is Map ? Map<String, dynamic>.from(p) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+enum _SendOutcome { delivered, retry, dropped }
 
 /// `sdk_version` sent with every event.
 const String kAnalyticsSdkVersion = 'nestcore_flutter/${NestCoreConstants.version}';
@@ -101,9 +157,13 @@ class _LifecycleObserver extends WidgetsBindingObserver {
 }
 
 class AnalyticsService {
-  final NestCoreHttpClient _httpClient;
+  /// The HTTP client batches are sent with. Swapped by [AnalyticsHub] when
+  /// the client that owned it is disposed while others still share this
+  /// service.
+  NestCoreHttpClient httpClient;
   final String _baseUrl;
-  final AnalyticsOptions options;
+  AnalyticsOptions _options;
+  AnalyticsOptions get options => _options;
   final AnalyticsStateStore _stateStore;
   final AnalyticsPlatformInfo _platformInfo;
   final AttributionProvider _attribution;
@@ -123,8 +183,26 @@ class AnalyticsService {
   String _sessionId;
 
   String? _userId;
+
+  /// New events, built into JSON when they are sent.
   final List<_Pending> _queue = [];
-  final Set<Future<void>> _inFlight = {};
+
+  /// Built events waiting to be sent, oldest first: failed batches, the
+  /// outbox from the last launch, first_open / install_attribution.
+  final List<Map<String, dynamic>> _ready = [];
+
+  /// The batch being sent right now.
+  List<Map<String, dynamic>> _inflight = const [];
+
+  /// Storage writes to run once the server has answered for an event
+  /// (first_open / install_attribution markers), by event_id.
+  final Map<String, Future<void> Function()> _onSettled = {};
+
+  late final Future<void> _outboxReady;
+  bool _outboxDirty = false;
+  Future<void>? _draining;
+  int _failures = 0;
+  Timer? _retryTimer;
   Timer? _flushTimer;
 
   // Campaign super-properties.
@@ -142,8 +220,9 @@ class AnalyticsService {
   Future<AnalyticsAppContext>? _contextFuture;
 
   // Lifecycle.
-  bool _started = false;
+  bool _autoStarted = false;
   bool _disposed = false;
+  bool get isDisposed => _disposed;
   _LifecycleObserver? _observer;
   bool _hadForeground = false;
   bool _inForeground = false;
@@ -160,16 +239,16 @@ class AnalyticsService {
   ui.ErrorCallback? _ourPlatformOnError;
 
   AnalyticsService({
-    required NestCoreHttpClient httpClient,
+    required this.httpClient,
     required String baseUrl,
     AnonymousIdStore idStore = const SecureAnonymousIdStore(),
-    this.options = const AnalyticsOptions(),
+    AnalyticsOptions options = const AnalyticsOptions(),
     AnalyticsStateStore stateStore = const SecureAnalyticsStateStore(),
     AnalyticsPlatformInfo? platformInfo,
     AttributionProvider? attributionProvider,
     DateTime Function()? clock,
-  })  : _httpClient = httpClient,
-        _baseUrl = baseUrl,
+  })  : _baseUrl = baseUrl,
+        _options = options,
         _stateStore = stateStore,
         _platformInfo = platformInfo ?? const MethodChannelAnalyticsPlatform(),
         _attribution = attributionProvider ?? const MethodChannelAnalyticsPlatform(),
@@ -178,6 +257,42 @@ class AnalyticsService {
         _sessionId = const Uuid().v4() {
     _anonymousIdReady = _loadAnonymousId(idStore);
     _stateReady = _loadState();
+    _outboxReady = _loadUndelivered();
+  }
+
+  /// Puts back what the last launch could not deliver: the outbox, and a
+  /// first_open / install_attribution the server never answered for.
+  Future<void> _loadUndelivered() async {
+    try {
+      final raw = await _stateStore.read(_kOutboxKey);
+      if (raw != null) {
+        _outboxDirty = true;
+        final list = jsonDecode(raw);
+        if (list is List) {
+          for (final e in list) {
+            if (e is Map && e['event_id'] is String) {
+              _addReady(Map<String, dynamic>.from(e));
+            }
+          }
+        }
+      }
+    } catch (e) {
+      _log('analytics outbox unreadable: $e');
+    }
+    try {
+      final fo = _FirstOpenState.parse(await _stateStore.read(_kFirstOpenKey));
+      final event = fo?.pending;
+      if (fo != null && event != null) {
+        _addCritical(event, () => _stateStore.write(_kFirstOpenKey, fo.at));
+      }
+    } catch (_) {}
+    try {
+      final event = _pendingReferrerEvent(await _stateStore.read(_kReferrerKey));
+      if (event != null) {
+        _addCritical(event, () => _stateStore.write(_kReferrerKey, 'done'));
+      }
+    } catch (_) {}
+    if (_ready.isNotEmpty) _scheduleFlush();
   }
 
   /// Reuse the stored id, or persist the fresh one. Storage failures (e.g. a
@@ -220,15 +335,35 @@ class AnalyticsService {
   // ---------------------------------------------------------------------------
 
   /// Turns on what [options] asks for: lifecycle events, install attribution
-  /// and error hooks. Called once by the client; a no-op afterwards.
+  /// and error hooks. Safe to call again: what is already running is kept.
   void start() {
-    if (_started || _disposed) return;
-    _started = true;
-    if (options.captureErrors) _installErrorHooks();
-    if (!options.autoTrack) return;
+    if (_disposed) return;
+    if (_options.captureErrors && _ourFlutterOnError == null) _installErrorHooks();
+    if (!_options.autoTrack || _autoStarted) return;
+    _autoStarted = true;
     _launchedAt = _now();
     _attachLifecycle(retry: true);
     _installFlow = _runInstallFlows();
+  }
+
+  /// Another client of the same project joined this shared service.
+  ///
+  /// The first client that asks for [AnalyticsOptions.autoTrack] turns
+  /// automatic tracking on with its options; later clients can only add
+  /// [AnalyticsOptions.captureErrors] and [AnalyticsOptions.debug].
+  void adopt(AnalyticsOptions incoming) {
+    if (_disposed) return;
+    final cur = _options;
+    final owner = !_autoStarted && !cur.autoTrack && incoming.autoTrack ? incoming : cur;
+    _options = AnalyticsOptions(
+      autoTrack: owner.autoTrack,
+      attribution: owner.attribution,
+      captureErrors: cur.captureErrors || incoming.captureErrors,
+      debug: cur.debug || incoming.debug,
+      appVersion: owner.appVersion ?? cur.appVersion ?? incoming.appVersion,
+      sessionTimeout: owner.sessionTimeout,
+    );
+    start();
   }
 
   /// Completes when the first-open / attribution work of this launch is done.
@@ -261,7 +396,7 @@ class AnalyticsService {
   /// Lifecycle hook (called by the binding observer; exposed for tests).
   @visibleForTesting
   void handleAppLifecycleState(AppLifecycleState state) {
-    if (!options.autoTrack || _disposed) return;
+    if (!_options.autoTrack || _disposed) return;
     if (state == AppLifecycleState.resumed) {
       _enterForeground();
     } else if (state == AppLifecycleState.paused ||
@@ -281,6 +416,14 @@ class AnalyticsService {
     _inForeground = true;
     final backgroundedAt = _backgroundedAt;
     _backgroundedAt = null;
+
+    // Back in the foreground after failed sends: start the backoff over (the
+    // app_open below schedules the next try).
+    if (_failures > 0) {
+      _failures = 0;
+      _retryTimer?.cancel();
+      _retryTimer = null;
+    }
 
     if (coldStart) {
       _serialStorage(_emitPreviousLaunchSessionEnd);
@@ -311,6 +454,9 @@ class AnalyticsService {
       'ended_at': now.toUtc().toIso8601String(),
     });
     _serialStorage(() => _stateStore.write(_kLastSessionKey, record));
+    // The app may be killed in the background: keep what is queued until the
+    // server has it. A send that finishes clears the outbox again.
+    if (_queue.isNotEmpty || _ready.isNotEmpty || _inflight.isNotEmpty) _persistOutbox();
     unawaited(flush());
   }
 
@@ -349,25 +495,26 @@ class AnalyticsService {
   Future<void> _runInstallFlows() async {
     try {
       await _anonymousIdReady;
+      await _outboxReady;
       if (_disposed) return;
       final launchedAt = _launchedAt ?? _now();
       final platform = _platformInfo.platform;
 
       String? firstOpen;
       try {
-        firstOpen = await _stateStore.read(_kFirstOpenKey);
+        firstOpen = _FirstOpenState.parse(await _stateStore.read(_kFirstOpenKey))?.at;
       } catch (e) {
         _log('analytics storage unavailable, skipping first_open: $e');
         return;
       }
 
       final wantReferrer =
-          options.attribution && platform == 'android' && !await _referrerDone();
+          _options.attribution && platform == 'android' && !await _referrerDone();
       final Future<InstallReferrerDetails>? referrer =
           wantReferrer ? _fetchReferrer() : null;
 
       if (firstOpen == null && !_anonymousIdStorageFailed) {
-        firstOpen = launchedAt.toUtc().toIso8601String();
+        final at = firstOpen = launchedAt.toUtc().toIso8601String();
         if (!_anonymousIdWasStored) {
           var campaign = const ParsedCampaign({});
           if (referrer != null) {
@@ -378,16 +525,23 @@ class AnalyticsService {
             }
           }
           if (_disposed) return;
-          _enqueue('first_open', properties: campaign.values, at: launchedAt);
+          // Kept in the marker until the server answers for it, so a failed
+          // send or a kill before the retry sends it again on the next launch.
+          final event = await _build(
+              _makePending('first_open', properties: campaign.values, at: launchedAt));
+          await _tryWrite(_kFirstOpenKey, jsonEncode({'at': at, 'pending': event}));
+          _addCritical(event, () => _stateStore.write(_kFirstOpenKey, at));
+          _scheduleFlush();
+        } else {
+          // An id stored by an earlier SDK version means an existing install
+          // updated to this one: mark it without sending first_open.
+          await _stateStore.write(_kFirstOpenKey, at);
         }
-        // An id stored by an earlier SDK version means an existing install
-        // updated to this one: mark it without sending first_open.
-        await _stateStore.write(_kFirstOpenKey, firstOpen);
       }
 
       if (referrer != null) await _handleReferrer(await referrer);
 
-      if (options.attribution && platform == 'ios' && firstOpen != null) {
+      if (_options.attribution && platform == 'ios' && firstOpen != null) {
         await _resolveAppleAds(DateTime.tryParse(firstOpen) ?? launchedAt);
       }
     } catch (e) {
@@ -395,11 +549,22 @@ class AnalyticsService {
     }
   }
 
+  /// Read already, or read and waiting for the server (sent from the marker).
   Future<bool> _referrerDone() async {
     try {
-      return await _stateStore.read(_kReferrerKey) == 'done';
+      final raw = await _stateStore.read(_kReferrerKey);
+      return raw == 'done' || (raw != null && raw.startsWith('{'));
     } catch (_) {
       return true;
+    }
+  }
+
+  /// A write whose failure must not stop the event from being sent.
+  Future<void> _tryWrite(String key, String value) async {
+    try {
+      await _stateStore.write(key, value);
+    } catch (e) {
+      _log('analytics storage failed: $e');
     }
   }
 
@@ -434,8 +599,11 @@ class AnalyticsService {
           if ((r.referrerClickTimestampSeconds ?? 0) > 0)
             'referrer_click_ts': r.referrerClickTimestampSeconds,
         }..removeWhere((_, v) => v == null);
-        _enqueue('install_attribution', properties: props);
-        await _stateStore.write(_kReferrerKey, 'done');
+        final event = await _build(_makePending('install_attribution', properties: props));
+        if (_disposed) return;
+        await _tryWrite(_kReferrerKey, jsonEncode({'pending': event}));
+        _addCritical(event, () => _stateStore.write(_kReferrerKey, 'done'));
+        _scheduleFlush();
       case InstallReferrerStatus.unsupported:
         await _stateStore.write(_kReferrerKey, 'done');
       case InstallReferrerStatus.unavailable:
@@ -478,7 +646,7 @@ class AnalyticsService {
     attempts++;
     var done = false;
     try {
-      final res = await _httpClient.post<dynamic>(
+      final res = await httpClient.post<dynamic>(
         '$_baseUrl/api/analytics/attribution/apple-ads',
         data: {
           'anonymous_id': _anonymousId,
@@ -645,6 +813,25 @@ class AnalyticsService {
   // Queue
   // ---------------------------------------------------------------------------
 
+  _Pending _makePending(
+    String event, {
+    Map<String, dynamic>? properties,
+    DateTime? at,
+    String? sessionIdOverride,
+    Object? userIdOverride = _unset,
+  }) {
+    final campaign = _activeCampaign();
+    return _Pending(
+      eventId: const Uuid().v4(),
+      event: event,
+      timestamp: (at ?? _now()).toUtc().toIso8601String(),
+      sessionId: sessionIdOverride ?? _sessionId,
+      userId: identical(userIdOverride, _unset) ? _userId : userIdOverride as String?,
+      properties: {...?campaign, ...?properties},
+      beforeState: !_stateLoaded,
+    );
+  }
+
   void _enqueue(
     String event, {
     Map<String, dynamic>? properties,
@@ -653,25 +840,76 @@ class AnalyticsService {
     Object? userIdOverride = _unset,
   }) {
     if (_disposed) return;
-    final campaign = _activeCampaign();
-    _queue.add(_Pending(
-      eventId: const Uuid().v4(),
-      event: event,
-      timestamp: (at ?? _now()).toUtc().toIso8601String(),
-      sessionId: sessionIdOverride ?? _sessionId,
-      userId: identical(userIdOverride, _unset) ? _userId : userIdOverride as String?,
-      properties: {...?campaign, ...?properties},
-      beforeState: !_stateLoaded,
+    _queue.add(_makePending(
+      event,
+      properties: properties,
+      at: at,
+      sessionIdOverride: sessionIdOverride,
+      userIdOverride: userIdOverride,
     ));
 
+    if (_failures > 0) {
+      // Backing off after a failed send: hold events for the retry.
+      _trim();
+      return;
+    }
     if (_queue.length >= _kBatchSize) {
       unawaited(flush());
       return;
     }
+    _scheduleFlush();
+  }
 
+  void _scheduleFlush() {
+    if (_disposed || _failures > 0) return;
     _flushTimer ??= Timer(_kFlushDelay, () {
       unawaited(flush());
     });
+  }
+
+  /// Builds one event with its context, once everything it needs has loaded.
+  Future<Map<String, dynamic>> _build(_Pending p) async {
+    await _stateReady;
+    return _toJson(p, await _appContext());
+  }
+
+  void _addReady(Map<String, dynamic> event) {
+    final id = event['event_id'];
+    for (final e in [..._inflight, ..._ready]) {
+      if (e['event_id'] == id) return;
+    }
+    _ready.add(event);
+  }
+
+  /// [onSettled] runs once the server has answered for this event (accepted,
+  /// a duplicate, or rejected as invalid), never after a failed send.
+  void _addCritical(Map<String, dynamic> event, Future<void> Function() onSettled) {
+    final id = event['event_id'];
+    if (id is String) _onSettled[id] = onSettled;
+    _addReady(event);
+  }
+
+  /// Keeps the undelivered events under [_kMaxPending]: the oldest
+  /// non-critical ones go first.
+  void _trim() {
+    var excess = _ready.length + _queue.length - _kMaxPending;
+    if (excess <= 0) return;
+    var dropped = 0;
+    for (var i = 0; i < _ready.length && excess > 0;) {
+      if (_kCriticalEvents.contains(_ready[i]['event'])) {
+        i++;
+        continue;
+      }
+      _ready.removeAt(i);
+      excess--;
+      dropped++;
+    }
+    while (excess > 0 && _queue.isNotEmpty) {
+      _queue.removeAt(0);
+      excess--;
+      dropped++;
+    }
+    if (dropped > 0) _log('analytics: dropped $dropped oldest undelivered events');
   }
 
   Future<AnalyticsAppContext> _appContext() {
@@ -698,45 +936,169 @@ class AnalyticsService {
       sessionId: p.sessionId,
       userId: p.userId,
       sdkVersion: kAnalyticsSdkVersion,
-      appVersion: options.appVersion ?? ctx.appVersion,
+      appVersion: _options.appVersion ?? ctx.appVersion,
       properties: props,
       deviceInfo: ctx.deviceInfo,
     ).toJson();
   }
 
-  /// Sends the queued events, and waits for batches already being sent.
-  Future<void> flush() async {
+  /// Sends everything waiting, including events kept from failed sends, and
+  /// completes when that is done (or has failed and been kept for a retry).
+  /// Never throws.
+  Future<void> flush() {
     _flushTimer?.cancel();
     _flushTimer = null;
-
-    if (_queue.isNotEmpty) {
-      final batch = List<_Pending>.from(_queue);
-      _queue.clear();
-      final sending = _send(batch);
-      _inFlight.add(sending);
-      unawaited(sending.whenComplete(() => _inFlight.remove(sending)));
-    }
-    if (_inFlight.isNotEmpty) await Future.wait(_inFlight.toList());
+    // One send loop at a time. Its first await always yields, so _draining is
+    // set here before the loop can clear it.
+    return _draining ??= _drain();
   }
 
-  /// Posts one batch. Never throws.
-  Future<void> _send(List<_Pending> batch) async {
+  Future<void> _drain() async {
     try {
       await _anonymousIdReady;
       await _stateReady;
-      final ctx = await _appContext();
-      final res = await _httpClient.post<dynamic>(
-        '$_baseUrl/api/analytics/events',
-        data: {'events': batch.map((p) => _toJson(p, ctx)).toList()},
-      );
-      if (options.debug) _logBatch(batch, res);
+      await _outboxReady;
+      while (true) {
+        if (_queue.isNotEmpty) {
+          final ctx = await _appContext();
+          final items = List<_Pending>.of(_queue);
+          _queue.clear();
+          for (final p in items) {
+            _ready.add(_toJson(p, ctx));
+          }
+        }
+        if (_ready.isEmpty) {
+          if (_outboxDirty) _persistOutbox();
+          // Markers and the outbox are written before flush() completes.
+          await _storageChain;
+          if (_queue.isEmpty && _ready.isEmpty) break;
+          continue;
+        }
+
+        final n = _ready.length < _kMaxRequestSize ? _ready.length : _kMaxRequestSize;
+        final batch = _ready.sublist(0, n);
+        _ready.removeRange(0, n);
+        _inflight = batch;
+        final outcome = await _post(batch);
+        _inflight = const [];
+
+        if (outcome == _SendOutcome.retry) {
+          _ready.insertAll(0, batch);
+          _trim();
+          _backOff();
+          _persistOutbox();
+          await _storageChain;
+          break;
+        }
+        _failures = 0;
+        _retryTimer?.cancel();
+        _retryTimer = null;
+      }
     } catch (e) {
-      // Analytics must never crash the app: the batch is dropped.
-      _log('analytics batch of ${batch.length} failed: ${_describe(e)}');
+      _log('analytics flush failed: $e');
+    } finally {
+      _draining = null;
     }
   }
 
-  void _logBatch(List<_Pending> batch, Response<dynamic> res) {
+  /// Posts one batch and says what to do with it.
+  Future<_SendOutcome> _post(List<Map<String, dynamic>> batch) async {
+    final Response<dynamic> res;
+    try {
+      res = await httpClient.post<dynamic>(
+        '$_baseUrl/api/analytics/events',
+        data: {'events': batch},
+      );
+    } catch (e) {
+      final retry = _isRetryable(e);
+      _log('analytics batch of ${batch.length} failed: ${_describe(e)}'
+          '${retry ? ' (kept, will retry)' : ' (dropped)'}');
+      return retry ? _SendOutcome.retry : _SendOutcome.dropped;
+    }
+    final status = res.statusCode ?? 200;
+    if (status >= 300) {
+      final retry = status == 408 || status == 429 || status >= 500;
+      _log('analytics batch of ${batch.length} failed: HTTP $status'
+          '${retry ? ' (kept, will retry)' : ' (dropped)'}');
+      return retry ? _SendOutcome.retry : _SendOutcome.dropped;
+    }
+    if (_options.debug) _logBatch(batch, res);
+    // The server has answered for every event in the batch: per-event
+    // rejections (invalid, duplicate) are final, so they are settled too.
+    for (final e in batch) {
+      final settle = _onSettled.remove(e['event_id']);
+      if (settle != null) _serialStorage(settle);
+    }
+    return _SendOutcome.delivered;
+  }
+
+  /// No answer (offline, DNS, timeout, TLS), a timeout status, rate limiting
+  /// or a server error: worth sending again. Any other 4xx is final.
+  static bool _isRetryable(Object e) {
+    if (e is DioException) {
+      final status = e.response?.statusCode;
+      if (status == null) return true;
+      return status == 408 || status == 429 || status >= 500;
+    }
+    return true;
+  }
+
+  void _backOff() {
+    _failures++;
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    if (_disposed) return;
+    final Duration delay;
+    if (_failures <= _kRetryDelays.length) {
+      delay = _kRetryDelays[_failures - 1];
+    } else if (_observer == null) {
+      // No lifecycle tracking to wake us on the next foreground.
+      delay = _kRetryDelays.last;
+    } else {
+      return;
+    }
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      unawaited(flush());
+    });
+  }
+
+  /// Writes every undelivered event (in flight, waiting, queued) to the
+  /// outbox, or clears it when there are none. Runs on the storage chain, so
+  /// the last call wins.
+  void _persistOutbox() {
+    _outboxDirty = true;
+    _serialStorage(_writeOutbox);
+  }
+
+  Future<void> _writeOutbox() async {
+    await _anonymousIdReady;
+    await _stateReady;
+    await _outboxReady;
+    final ctx = await _appContext();
+    final seen = <String>{};
+    var events = <Map<String, dynamic>>[];
+    for (final e in [..._inflight, ..._ready, for (final p in _queue) _toJson(p, ctx)]) {
+      final id = e['event_id'];
+      if (id is String && seen.add(id)) events.add(e);
+    }
+    if (events.isEmpty) {
+      await _stateStore.delete(_kOutboxKey);
+      _outboxDirty = false;
+      return;
+    }
+    if (events.length > _kMaxPending) {
+      final critical = events.where((e) => _kCriticalEvents.contains(e['event'])).toList();
+      final rest = events.where((e) => !_kCriticalEvents.contains(e['event'])).toList();
+      final keep = _kMaxPending - critical.length;
+      events = [...critical, ...rest.sublist(rest.length - (keep < 0 ? 0 : keep))];
+    }
+    await _stateStore.write(_kOutboxKey, jsonEncode(events));
+  }
+
+  void _logBatch(List<Map<String, dynamic>> batch, Response<dynamic> res) {
     final data = res.data;
     if (data is! Map) {
       _log('analytics batch of ${batch.length}: HTTP ${res.statusCode}');
@@ -750,7 +1112,7 @@ class AnalyticsService {
         if (err is Map) {
           final index = err['index'];
           final name = index is int && index >= 0 && index < batch.length
-              ? ' ${batch[index].event}'
+              ? ' ${batch[index]['event']}'
               : '';
           _log('  rejected$name (#$index, ${err['event_id']}): ${err['reason']}');
         } else {
@@ -770,12 +1132,13 @@ class AnalyticsService {
   }
 
   void _log(String message) {
-    if (options.debug) debugPrint('[NestCore] $message');
+    if (_options.debug) debugPrint('[NestCore] $message');
   }
 
   /// Sends any queued events, then stops automatic tracking and restores the
-  /// error handlers it chained.
-  Future<void> dispose() {
+  /// error handlers it chained. What cannot be delivered stays in the outbox
+  /// for the next launch.
+  Future<void> dispose() async {
     final observer = _observer;
     if (observer != null) {
       try {
@@ -784,9 +1147,12 @@ class AnalyticsService {
       _observer = null;
     }
     _removeErrorHooks();
+    _retryTimer?.cancel();
+    _retryTimer = null;
     final done = flush();
     _disposed = true;
-    return done;
+    await done;
+    await _storageChain;
   }
 }
 

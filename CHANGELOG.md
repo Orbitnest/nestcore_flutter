@@ -1,3 +1,11 @@
+## [1.13.1]
+
+### Fixed — analytics delivery
+- **Failed batches are no longer dropped.** A batch that fails to send (no connection, DNS not ready on first launch, timeout, HTTP 408, 429 or 5xx) goes back to the front of the queue and is retried after 5 s, 30 s and 2 minutes, then when the app returns to the foreground. Other 4xx responses are final. Up to 500 undelivered events are kept; past that the oldest are dropped first, never `first_open` or `install_attribution`.
+- **Undelivered events survive a kill.** They are saved when a send fails and when the app goes to the background (including a batch still in flight) and are sent first on the next launch. Each event keeps its `event_id`, so a resend the server already has is ignored as a duplicate.
+- **`first_open` and `install_attribution` are marked done only once the server has answered for them.** Before, `first_open` was marked when it was queued, so an install whose first request failed never sent it, or its Play referrer `utm_*` / `gclid`. Until the server answers, the event is kept with its marker and sent again on the next launch; the Play referrer is not read twice.
+- **One analytics service per project.** Every `NestCoreClient.create()` used to start its own automatic tracking, multiplying `app_open` / `session_start`, splitting sessions and racing on `first_open`. All clients of a project now share one queue, session and lifecycle observer. The first client with `autoTrack: true` turns tracking on (clients with `autoTrack: false` don't turn it off), later clients can add `captureErrors` or `debug`, and disposing a client doesn't stop tracking while another client of the project is alive. The `autoTrack: false` workaround for extra clients is no longer needed but still works.
+
 ## [1.13.0]
 
 ### Added — automatic analytics

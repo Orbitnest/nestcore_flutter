@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'nestcore_flutter'
-  s.version          = '1.13.0'
+  s.version          = '1.13.1'
   s.summary          = 'NestCore Flutter SDK native helpers.'
   s.description      = <<-DESC
 Device and app info for NestCore analytics, and the AdServices attribution
